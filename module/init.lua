@@ -12,9 +12,9 @@ local MAX_TYPES        = constants.MAX_UNIT_TYPES
 local MAX_PROFILES     = MAX_TYPES * 2
 local MAX_UNITS
 
-local function resolve(native_cadence, config, has_priorities)
-local function locate(pattern)
-    local ok, address = pcall(core.AOBScan, pattern)
+local function locate(pattern, scanned)
+    local ok, address = true, scanned
+    if not scanned then ok, address = pcall(core.AOBScan, pattern) end
     assert(ok and type(address) == 'number' and address >= 0x400000 and address < 0x700000,
         '[custom-projectiles] unsupported executable or conflicting module at signature: ' .. pattern)
     -- A still-valid cached site need not be the first match after another
@@ -32,6 +32,65 @@ local function locate(pattern)
     return address
 end
 
+-- Some sites are also redirected by other extensions: Smarter Walls at the
+-- unit update loop, Improved Siegeengines and the ghost-object fix at the
+-- entity update, Improved Tunnelers at the toolbar button handler. Each one
+-- replaces the first instructions with a jump (padded with nops) to its own
+-- handler, which replays those instructions once and returns after them.
+-- Find the site by the unchanged code that follows. When another extension
+-- got there first, return its handler as `chain`: this module's handler then
+-- continues into it instead of replaying the instructions itself, so they
+-- still run exactly once. The jump must lead into extension code, never into
+-- the game image. Nothing is written here; install() redirects the sites.
+-- Whether `address` lies in the game executable's image, as the framework reports it.
+local function in_game_image(address)
+    local first, last = ucp.internal.getMainImageRange()
+    return address >= first and address <= last
+end
+local function shared_site(displaced, size, tail, what)
+    local plain = displaced .. ' ' .. tail
+    local found, address = pcall(core.AOBScan, plain)
+    if found and type(address) == 'number' and address >= 0x400000 and address < 0x700000 then
+        return locate(plain, address)
+    end
+    local site = locate('E9 ? ? ? ?' .. string.rep(' 90', size - 5) .. ' ' .. tail)
+    local chain = (site + 5 + core.readInteger(site + 1)) % 4294967296
+    -- Extension code lies outside the whole game image and the null region.
+    assert(chain >= 0x10000 and not in_game_image(chain),
+        '[custom-projectiles] unsupported executable or conflicting module at signature: ' .. plain)
+    log(INFO, string.format('%s is already redirected by another extension; continuing into its handler at 0x%X',
+        what, chain))
+    return site, chain
+end
+
+-- EntityState::update: the code after its 6-byte prologue (push ecx/ebx/ebp/esi,
+-- mov esi, ecx), unique in both 1.41 executables. The prologue is the game's
+-- or another extension's jmp + nop.
+local ENTITY_TAIL = '8B 0D ? ? ? ? B8 67 66 66 66 F7 E9 C1 FA 02 8B C2 C1 E8 1F 03 C2 8D 04 80 03 C0 2B C8 75 07 C7 46 08 19 00 00 00'
+local ENTITY_PROLOGUE = {0x51, 0x53, 0x55, 0x56, 0x8B, 0xF1}
+local entity_update_entry
+local function entity_update_site()
+    local what = '[custom-projectiles] unsupported executable or conflicting module at the entity update'
+    if not entity_update_entry then
+        local found, tail = pcall(core.AOBScan, ENTITY_TAIL)
+        assert(found and type(tail) == 'number', what)
+        entity_update_entry = tail - #ENTITY_PROLOGUE
+    end
+    local site = entity_update_entry
+    local pristine = true
+    for index, byte in ipairs(ENTITY_PROLOGUE) do
+        pristine = pristine and core.readByte(site + index - 1) == byte
+    end
+    if pristine then return site end
+    assert(core.readByte(site) == 0xE9 and core.readByte(site + 5) == 0x90, what)
+    local chain = (site + 5 + core.readInteger(site + 1)) % 4294967296
+    assert(chain >= 0x10000 and not in_game_image(chain), what)
+    log(INFO, string.format('the entity update is already redirected by another extension; continuing into its handler at 0x%X',
+        chain))
+    return site, chain
+end
+
+local function resolve(native_cadence, config, has_priorities)
 -- UnitsState::fireUnitProjectile(unitID, entityType, targetX, targetY, targetZ)
 -- thiscall, ecx = unit array base - 0x614. Every shooting unit in the game
 -- funnels through here before EntityState::spawnProjectileEntity is reached.
@@ -101,17 +160,9 @@ for _, cfg in pairs(config.units) do
 end
 
 -- Inside UnitsState::updateUnits, reached once per tick for every living unit.
--- Its first 5 bytes (`add edx,1` + `mov [esi],edx`) may already be a jump from another
--- module (Smarter Walls hooks the same spot), so find it by what follows and chain on.
-local unit_tick_addr = locate("8B 15 ? ? ? ? 69 D2 90 04 00 00 33 C9 66 89 8C 32 AE 09 00 00") - 5
-local unit_tick_chain
-if core.readByte(unit_tick_addr) % 256 == 0xE9 then
-    unit_tick_chain = (unit_tick_addr + 5 + core.readInteger(unit_tick_addr + 1)) % 4294967296
-else
-    assert(core.readInteger(unit_tick_addr) % 4294967296 == 0x8901C283
-        and core.readByte(unit_tick_addr + 4) % 256 == 0x16,
-        '[custom-projectiles] unsupported executable or conflicting module at the unit update loop')
-end
+-- Its first 5 bytes are `add edx,1` + `mov [esi],edx`.
+local unit_tick_addr, unit_tick_chain = shared_site('83 C2 01 89 16', 5,
+    '8B 15 ? ? ? ? 69 D2 90 04 00 00 33 C9 66 89 8C 32 AE 09 00 00', 'the unit update loop')
 local animation_addr, release_cycles, catapult_rest, trebuchet_rest, horse_addr, hunter_addr, hunter_script, hunter_sound, sound_this, hunter_end, face_point, face_unit
 if native_cadence then
     animation_addr = locate('A1 ? ? ? ? 69 C0 90 04 00 00 01 9C 30 54 06 00 00')
@@ -201,28 +252,29 @@ assert(core.readSmallInteger(unit_tick_addr + 0x3A2) % 65536 == 0xFA81
 local unit_capacity = core.readInteger(unit_tick_addr + 0x3A4)
 assert(unit_capacity == (data.version.isExtreme() and 10000 or 2500),
     '[custom-projectiles] unsupported unit-array capacity modification')
-local spawn_site, entity_site, entity_array, entity_chain
-if next(config.projectiles or {}) or next(config.decorations or {}) then
-    spawn_site = locate('83 EC 08 53 8B 5C 24 34 83 FB 2B 56 8B F1')
-    -- Improved Siegeengines hooks the same 6 byte prologue (jmp + nop); chain onto it then.
-    local plain, site = pcall(locate, '51 53 55 56 8B F1 8B 0D ? ? ? ? B8 67 66 66 66 F7 E9')
-    if plain then
-        entity_site = site
-    else
-        entity_site = locate('E9 ? ? ? ? 90 8B 0D ? ? ? ? B8 67 66 66 66 F7 E9')
-        entity_chain = (entity_site + 5 + core.readInteger(entity_site + 1)) % 4294967296
-    end
-    -- The dispatcher loads EntityState as `this` immediately before calling
-    -- the resolved native spawner. Decode both operands from that call site.
+-- The dispatcher loads EntityState as `this` immediately before calling
+-- the resolved native spawner. Decode both operands from that call site.
+local function entity_records()
+    local spawn = locate('83 EC 08 53 8B 5C 24 34 83 FB 2B 56 8B F1')
     local call_site = locate('52 51 50 B9 ? ? ? ? E8 ? ? ? ? 0F BF 86 EC 08 00 00 85 C0 5F 5E 5B 74 0F 69')
     local target = (call_site + 13 + core.readInteger(call_site + 9)) % 4294967296
     local entity_state = core.readInteger(call_site + 4)
-    assert(target == spawn_site and entity_state >= 0x700000 and entity_state % 4 == 0,
+    assert(target == spawn and entity_state >= 0x700000 and entity_state % 4 == 0,
         '[custom-projectiles] unsupported native entity spawner context')
-    entity_array = entity_state + 20
+    return spawn, entity_state + 20
 end
-return {locate=locate, fire=fire_projectile_addr, acquire=acquire_target_addr, tick=unit_tick_addr,
-    tickChain=unit_tick_chain,
+local spawn_site, entity_site, entity_chain, entity_array, entity_records_addr
+if next(config.projectiles or {}) or next(config.decorations or {}) then
+    spawn_site, entity_array = entity_records()
+    entity_records_addr = entity_array
+    entity_site, entity_chain = entity_update_site()
+else
+    -- Read-only: lets a save with custom graphics be loaded with a file that
+    -- has none. Without it those records keep their saved graphics IDs.
+    local ok, _, records = pcall(entity_records)
+    entity_records_addr = ok and records or nil
+end
+return {locate=locate, fire=fire_projectile_addr, acquire=acquire_target_addr, tick=unit_tick_addr, tickChain=unit_tick_chain, sharedSite=shared_site,
     prepareTarget=prepare_target_addr,
     priorityGate=priority_gate, priorityGateContinue=priority_gate_continue,
     priorityReject=priority_reject, priorityScore=priority_score,
@@ -239,6 +291,7 @@ return {locate=locate, fire=fire_projectile_addr, acquire=acquire_target_addr, t
     teams=team_table_addr, buildings=building_base_addr, aic=aic_array_base,
     playerAic=player_aic_addr, cow=aic_cow_addr, units=unit_array_base,
     spawn=spawn_site, entityUpdate=entity_site, entityChain=entity_chain, entityArray=entity_array,
+    entityRecords=entity_records_addr,
     this=unit_state_this, current=current_unit_id_addr, capacity=unit_capacity}
 end
 
@@ -346,7 +399,9 @@ end
 local data_addr = nil
 local volley_addr = nil
 local apply_unit
+local unit_ranges = {}
 local installed = false
+local native_range_table
 local persistent
 local release_cycles
 local variant_by_id = {}
@@ -375,6 +430,20 @@ end
 -- the assembler inside that budget.
 local NEWLINE = string.char(10)
 
+-- The framework writes each constant above the script as
+-- string.format("0x%X", value) (core.assemble, framework 3.0.7 and 3.0.8).
+-- A negative Lua integer becomes a 64-bit literal there, which no 32-bit
+-- operand accepts (FASM error -121, "value out of range"), and a fraction
+-- stops the format call. Every constant here is a 32-bit operand, so pass its
+-- unsigned 32-bit encoding and name any value that has none.
+local function dword_constant(name, value)
+    local integer = type(value) == 'number' and math.tointeger(value)
+    assert(integer and integer >= -0x80000000 and integer <= 0xFFFFFFFF,
+        '[custom-projectiles] assembler constant ' .. tostring(name)
+        .. ' is not a 32-bit integer: ' .. tostring(value))
+    return integer & 0xFFFFFFFF
+end
+
 local function assemble_blob(script, values)
     local lines = {}
     for raw in (script .. NEWLINE):gmatch("([^" .. NEWLINE .. "]*)" .. NEWLINE) do
@@ -388,13 +457,15 @@ local function assemble_blob(script, values)
     local used = {}
     for name, value in pairs(values) do
         if body:find("%f[%w_]" .. name .. "%f[^%w_]") then
-            used[name] = value
+            used[name] = dword_constant(name, value)
         end
     end
     return core.allocateAssembly(body, used)
 end
 
 local function install(config)
+    -- Checked before any binding, allocation or write.
+    assert(modules['map-extensions'], '[custom-projectiles] map-extensions is required')
     local has_decorations = next(config.decorations or {}) ~= nil
     local profile_count = MAX_TYPES * 2
     for _, cfg in pairs(config.units) do profile_count = profile_count + 2 * #(cfg.near_decorations or {}) end
@@ -420,9 +491,10 @@ local function install(config)
         end) then has_manual_range = true end
     end
     local native = resolve(cadence.required(config), config, has_priorities)
+    native_range_table = native.nativeRangeTable
     MAX_UNITS = native.capacity
     layout(profile_count, next(config.projectiles or {})~=nil or has_decorations, has_decorations, has_priorities, has_ammo_rules)
-    local native_decorations = has_decorations and decorations.resolve(native.locate)
+    local native_decorations = has_decorations and decorations.resolve(native.locate, native.sharedSite)
     if native_decorations then
         assert(native_decorations.entityState == native.entityArray - 20,
             '[custom-projectiles] conflicting native entity-state bindings')
@@ -505,9 +577,11 @@ local function install(config)
         NATIVEBLOCKT  = data_addr + OFF_NATIVEBLOCK,
         NATIVEATTACKT = data_addr + OFF_NATIVEATTACK,
         NATIVESTARTT  = data_addr + OFF_NATIVESTART,
-        CATRESTCYCLE = native.catapultRest and native.catapultRest.cycle or -1,
+        -- No native reload pose has this cycle, so an inactive siege engine
+        -- never matches its rest check.
+        CATRESTCYCLE = native.catapultRest and native.catapultRest.cycle or constants.NO_REST_CYCLE,
         CATRELEASELEAD = native.catapultRest and native.catapultRest.lead or 0,
-        TREBRESTCYCLE = native.trebuchetRest and native.trebuchetRest.cycle or -1,
+        TREBRESTCYCLE = native.trebuchetRest and native.trebuchetRest.cycle or constants.NO_REST_CYCLE,
         TREBRELEASELEAD = native.trebuchetRest and native.trebuchetRest.lead or 0,
         FACEPOINT     = native.facePoint or 0,
         FACEUNIT      = native.faceUnit or 0,
@@ -755,18 +829,12 @@ local function install(config)
     values.RESUME = fire_projectile_addr + 7
     local fire_hook = assemble_blob(templates.fire_hook_code, values)
 
-    -- Tick hook: exactly 5 bytes (`add edx,1` + `mov [esi],edx`), replayed at the end.
+    -- Tick hook: exactly 5 bytes (`add edx,1` + `mov [esi],edx`). It ends in
+    -- TICKCONTINUE: the replay of those instructions, or the handler of an
+    -- extension that redirected the site first and replays them itself.
     values.RESUME = unit_tick_addr + 5
-    local tick_script = templates.tick_hook_code
-    if native.tickChain then
-        -- Another module's hook owns the original 5 bytes and replays them itself.
-        values.RESUME = native.tickChain
-        local replay = "    add edx, 1\n    mov [esi], edx\n    jmp RESUME"
-        local a, b = tick_script:find(replay, 1, true)
-        assert(a, '[custom-projectiles] unit tick hook tail not found')
-        tick_script = tick_script:sub(1, a - 1) .. "    jmp RESUME" .. tick_script:sub(b + 1)
-    end
-    local tick_hook = assemble_blob(tick_script, values)
+    values.TICKCONTINUE = native.tickChain or assemble_blob(templates.tick_original_code, values)
+    local tick_hook = assemble_blob(templates.tick_hook_code, values)
 
     local ground_hook, accuracy_hook
     if native.groundAim then
@@ -809,13 +877,9 @@ local function install(config)
         values.SPAWNORIGINAL=assemble_blob(runtime.spawn_original,values)
         spawn_hook=assemble_blob(runtime.spawn,values)
         values.ENTITYRESUME=entity_site+6
-        if native.entityChain then
-            -- Another module's hook replays the prologue; calling it is calling the original.
-            values.ENTITYRESUME=native.entityChain
-            values.ENTITYORIGINAL=assemble_blob('spriteUpdateOriginal:' .. NEWLINE .. 'jmp ENTITYRESUME',values)
-        else
-            values.ENTITYORIGINAL=assemble_blob(runtime.update_original,values)
-        end
+        -- An extension that redirected the prologue first replays it in its
+        -- own handler; calling that handler is calling the original.
+        values.ENTITYORIGINAL=native.entityChain or assemble_blob(runtime.update_original,values)
         entity_hook=assemble_blob(runtime.update,values)
     end
 
@@ -828,26 +892,52 @@ local function install(config)
     end
     persistent = require('state').new({
         {'seed', data_addr + OFF_SEED, 4},
-        {'cooldown', data_addr + OFF_COOLDOWN, MAX_UNITS * 4},
-        {'lastpos', data_addr + OFF_LASTPOS, MAX_UNITS * 4},
-        {'movement', data_addr + OFF_MOVECD, MAX_UNITS * 4},
-        {'pending', data_addr + OFF_PENDING, MAX_UNITS * 4},
-        {'pending-cooldown', data_addr + OFF_PENDCD, MAX_UNITS * 4},
-        {'sync-wait', data_addr + OFF_SYNCWAIT, MAX_UNITS * 4},
-        {'uid', data_addr + OFF_UID, MAX_UNITS * 4},
-        {'identity', data_addr + OFF_IDENTITY, MAX_UNITS * 4},
-        {'profile', data_addr + OFF_PROFILESTATE, MAX_UNITS * 4},
-        {'weapon-cycle', data_addr + OFF_WEAPONCYCLE, MAX_UNITS * 4},
-        {'weapon-tick', data_addr + OFF_WEAPONTICK, MAX_UNITS * 4},
-        {'weapon-phase', data_addr + OFF_WEAPONPHASE, MAX_UNITS * 4},
+        {'cooldown', data_addr + OFF_COOLDOWN, MAX_UNITS * 4, units=true},
+        {'lastpos', data_addr + OFF_LASTPOS, MAX_UNITS * 4, units=true},
+        {'movement', data_addr + OFF_MOVECD, MAX_UNITS * 4, units=true},
+        {'pending', data_addr + OFF_PENDING, MAX_UNITS * 4, units=true},
+        {'pending-cooldown', data_addr + OFF_PENDCD, MAX_UNITS * 4, units=true},
+        {'sync-wait', data_addr + OFF_SYNCWAIT, MAX_UNITS * 4, units=true},
+        {'uid', data_addr + OFF_UID, MAX_UNITS * 4, units=true},
+        {'identity', data_addr + OFF_IDENTITY, MAX_UNITS * 4, units=true},
+        {'profile', data_addr + OFF_PROFILESTATE, MAX_UNITS * 4, units=true},
+        {'weapon-cycle', data_addr + OFF_WEAPONCYCLE, MAX_UNITS * 4, units=true},
+        {'weapon-tick', data_addr + OFF_WEAPONTICK, MAX_UNITS * 4, units=true},
+        {'weapon-phase', data_addr + OFF_WEAPONPHASE, MAX_UNITS * 4, units=true},
         {'entity-variant', data_addr + OFF_ENTITYVARIANT, 3000*4},
         {'entity-uid', data_addr + OFF_ENTITYUID, 3000*4},
         {'entity-type', data_addr + OFF_ENTITYTYPE, 3000*4},
         {'variant-gm', data_addr + OFF_VARIANTGM, 34*4, true},
+        -- Native graphics ID each variant replaces; format 6 and later.
+        {'variant-base-gm', data_addr + OFF_VARIANTBASEGM, 34*4, true, since=6},
         {'decoration-variant', data_addr + OFF_DECORVARIANT, 3000*4},
         {'decoration-uid', data_addr + OFF_DECORUID, 3000*4},
         {'decoration-gm', data_addr + OFF_DECORGM, 34*4, true},
-    }, config, MAX_PROFILES, rebuild)
+    }, config, MAX_PROFILES, rebuild, MAX_UNITS, {
+        -- Native graphics ID of a projectile kind, as spawned by the game.
+        projectile_gm = function(kind) return sprites.projectile_gm[kind] end,
+        -- Whether a native graphics ID fits an entity kind. The game spawns
+        -- fire arrows as arrows (kind 1) on the fire-arrow sheet.
+        native_sheet = function(kind, gm)
+            return gm == sprites.projectile_gm[kind]
+                or (kind == constants.projectile_names.arrow
+                    and gm == sprites.projectile_gm[constants.projectile_names.fire_arrow])
+        end,
+        -- Write a native graphics ID back into a game entity record (232
+        -- bytes; UID at +0x30, graphics ID at +0x06), only while it is still
+        -- the saved entity showing the saved custom slot.
+        restore = native.entityRecords and function(entity, uid, slot, gm, kind)
+            if entity < 1 or entity >= 3000 then return end
+            local record = native.entityRecords + entity * 232
+            local alive = core.readSmallInteger(record + 0x28) % 65536
+            if (alive == 1 or alive == 2)
+                    and core.readSmallInteger(record + 0x2A) % 65536 == kind
+                    and core.readInteger(record + 0x30) % 4294967296 == uid
+                    and core.readSmallInteger(record + 0x06) % 65536 == slot then
+                core.writeSmallInteger(record + 0x06, gm)
+            end
+        end,
+    })
     sprites.install(resources,function(asset)
         for _, name in ipairs(asset.decorations or {}) do
             set_entry(OFF_DECORGM, config.decorations[name].id, asset.slot)
@@ -866,7 +956,6 @@ local function install(config)
         core.writeCode(native_decorations.filter, {0xE9,
             core.itob(core.getRelativeAddress(native_decorations.filter,decoration_filter,-5)),0x90})
     end
-    assert(modules['map-extensions'], '[custom-projectiles] map-extensions is required')
     modules['map-extensions']:registerSection('projectileModifier', persistent)
     core.writeCode(fire_projectile_addr, {
         0xE9, core.itob(core.getRelativeAddress(fire_projectile_addr, fire_hook, -5)), 0x90, 0x90
@@ -1019,6 +1108,7 @@ apply_unit = function(name, cfg, profile)
 
     if cfg["range"] ~= nil then
         set_entry(OFF_RANGE, id, cfg["range"])
+        if profile == nil then unit_ranges[id] = cfg["range"] end
     end
 
     if cfg["wall_min_distance"] ~= nil then
@@ -1121,6 +1211,31 @@ apply_unit = function(name, cfg, profile)
     log(INFO, string.format("[custom-projectiles] applied '%s' (type %d)", name, id))
 end
 
+-- Adds another extension's native code at the entry of EntityState::update,
+-- in either load order and whether or not this module hooks it itself.
+-- build(original) returns the address of that code. It runs with the entry
+-- state (ecx = EntityState, return address on top), keeps every register and
+-- ends in `jmp original`, which runs the game's update and any earlier handler.
+namespace.hookEntityUpdate = function(self, build)
+    local site, original = entity_update_site()
+    original = original or assemble_blob(require('sprite_runtime').update_original, {ENTITYRESUME = site + 6})
+    local handler = build(original)
+    core.writeCode(site, {0xE9, core.itob(core.getRelativeAddress(site, handler, -5)), 0x90})
+end
+
+-- The game's projectile range table while this module redirects the
+-- instruction in acquireShootTarget that reads it (threat_priority settings);
+-- nil otherwise, and that instruction is the game's own.
+-- The ranges (tiles) set in the projectile file, by unit type; other modules that pick targets
+-- for these units keep within them.
+namespace.getUnitRanges = function(self)
+    return unit_ranges
+end
+
+namespace.nativeRangeTable = function(self)
+    return native_range_table
+end
+
 namespace.apply = function(config)
     assert(not installed, '[custom-projectiles] settings cannot be changed during a running session; relaunch the game')
     local validated = configuration.validate(config)
@@ -1173,7 +1288,7 @@ namespace.disable = function(self, config)
     return true
 end
 
-namespace.simulationStateFormat = 5
+namespace.simulationStateFormat = 6  -- the saved state format written by state.lua
 namespace.serializeSimulationState = function(self, handle)
     if persistent then persistent:serialize(handle) end
 end
